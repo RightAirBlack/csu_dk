@@ -34,7 +34,6 @@ class AccountRow(TypedDict):
     """accounts 表一行（密文字段在读出来时已解密）。"""
 
     id: int
-    user_id: int
     csu_username: str
     password_enc: str
     enabled: int
@@ -55,13 +54,6 @@ class AccountRow(TypedDict):
     checkin_end: str | None
     created_at: str
     updated_at: str
-
-
-class UserRow(TypedDict):
-    id: int
-    email: str
-    created_at: str
-    last_login_at: str | None
 
 
 class RecordRow(TypedDict):

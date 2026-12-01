@@ -267,7 +267,8 @@ def test_evidence_is_kept_for_later_inspection(monkeypatch):
     debug_dir = cfg.DATA_DIR / "captcha-debug"
     assert (debug_dir / "last-login-page.html").exists()
     assert (debug_dir / "last-captcha.png").read_bytes() == b"\x89PNG-fake"
-    assert oct((debug_dir / "last-captcha.png").stat().st_mode)[-3:] == "600", "现场证据也要收紧权限"
+    if __import__("os").name != "nt":
+        assert oct((debug_dir / "last-captcha.png").stat().st_mode)[-3:] == "600", "现场证据也要收紧权限"
 
 
 @pytest.mark.parametrize(("raw", "expected"), [

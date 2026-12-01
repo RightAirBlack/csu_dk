@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from datetime import timedelta
 
 from fastapi.testclient import TestClient
 
@@ -25,11 +24,11 @@ def assert_no_leak(text: str) -> None:
         assert leak not in text, f"敏感内容泄漏：{text}"
 
 
-def make_account(user_id: int, **overrides) -> dict:
+def make_account(**overrides) -> dict:
     now = local_now(cfg.config.tz)
     last_message = overrides.pop("last_message", None)
     row = {
-        "user_id": user_id, "csu_username": f"94{next(_counter):07d}",
+        "csu_username": f"94{next(_counter):07d}",
         "password_enc": encrypt_secret("pw"), "enabled": 1, "dkdz": "",
         "created_at": to_local_iso(now), "updated_at": to_local_iso(now),
     }
@@ -40,22 +39,10 @@ def make_account(user_id: int, **overrides) -> dict:
     return db.get_account_by_id(account["id"])
 
 
-def user() -> dict:
-    """每测试独立用户，避免账号数上限互相干扰。"""
-    return db.upsert_user(f"scrub-{next(_counter)}@example.com",
-                          to_local_iso(local_now(cfg.config.tz)))
-
-
-def api_client(email: str, **client_options) -> TestClient:
+def api_client(**client_options) -> TestClient:
     for limiter in auth.limiters.values():
         limiter.reset()
-    now = local_now(cfg.config.tz)
-    db.insert_login_code(email, auth.hash_login_code(email, "424242"),
-                         to_local_iso(now + timedelta(minutes=10)), to_local_iso(now))
-    client = TestClient(app, **client_options)
-    response = client.post("/api/auth/verify", json={"email": email, "code": "424242"})
-    assert response.status_code == 200, response.text
-    return client
+    return TestClient(app, **client_options)
 
 
 class FakeClient:
@@ -82,7 +69,7 @@ class FakeClient:
 
 
 def attach(monkeypatch, client, **overrides) -> dict:
-    account = make_account(user()["id"], token="t", casual="c", cookies="[]",
+    account = make_account(token="t", casual="c", cookies="[]",
                            token_at=to_local_iso(local_now(cfg.config.tz)), **overrides)
     monkeypatch.setattr("app.checkin.build_client", lambda _account: client)
     return db.get_account_by_id(account["id"])
@@ -166,8 +153,7 @@ def test_api_probe_failure_response_is_scrubbed(monkeypatch):
         raise RuntimeError(f"学号或密码有误（{SECRET}）")
 
     monkeypatch.setattr("app.accounts.verify_login", reject)
-    owner = user()
-    client = api_client(owner["email"])
+    client = api_client()
     response = client.post("/api/accounts", json={"csuUsername": "977600001", "password": "x"})
 
     assert response.status_code == 400
@@ -176,14 +162,13 @@ def test_api_probe_failure_response_is_scrubbed(monkeypatch):
 
 
 def test_classification_uses_raw_text_while_response_is_scrubbed(monkeypatch):
-    owner = user()
-    account = make_account(owner["id"])
+    account = make_account()
 
     def reject(*_a, **_k):
         raise RuntimeError('认证失败 {"pwd": "密码错误"}')
 
     monkeypatch.setattr("app.accounts.verify_login", reject)
-    client = api_client(owner["email"])
+    client = api_client()
     response = client.post("/api/accounts", json={"csuUsername": account["csu_username"]})
 
     assert response.status_code == 400
@@ -192,11 +177,10 @@ def test_classification_uses_raw_text_while_response_is_scrubbed(monkeypatch):
 
 
 def test_read_side_scrubs_old_records_and_last_message():
-    owner = user()
     now = to_local_iso(local_now(cfg.config.tz))
-    account = make_account(owner["id"], last_message=f"打卡失败：{SECRET}")
+    account = make_account(last_message=f"打卡失败：{SECRET}")
     db.add_record(account["id"], now, "schedule", "failed", f"提交失败：{SECRET}")
-    client = api_client(owner["email"])
+    client = api_client()
 
     mine = next(item for item in client.get("/api/accounts").json()["accounts"]
                 if item["id"] == account["id"])
@@ -215,9 +199,8 @@ def test_read_side_scrubs_old_records_and_last_message():
 def test_ui_context_rows_scrubbed():
     from app import ui
 
-    owner = user()
-    account = make_account(owner["id"], last_message=f"打卡失败：{SECRET}")
-    context = ui._context(owner)
+    account = make_account(last_message=f"打卡失败：{SECRET}")
+    context = ui._context()
     row = next(item for item in context["rows"] if item["raw"]["id"] == account["id"])
     assert "打卡失败" in row["raw"]["last_message"]
     assert_no_leak(json.dumps(row, ensure_ascii=False))
@@ -231,7 +214,7 @@ def test_unexpected_error_log_is_scrubbed(monkeypatch):
         raise RuntimeError(f"内部故障 {SECRET}")
 
     monkeypatch.setattr("app.main.db.list_accounts", boom)
-    client = api_client(user()["email"], raise_server_exceptions=False)
+    client = api_client(raise_server_exceptions=False)
     response = client.get("/api/accounts")
 
     assert response.status_code == 500

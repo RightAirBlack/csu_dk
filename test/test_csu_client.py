@@ -86,14 +86,20 @@ def test_connection_failure_on_proxy_exit_cools_it_down(monkeypatch, stage):
         assert secret not in str(events)
 
 
-def test_missing_proxy_prevents_session_creation(monkeypatch):
+def test_empty_proxies_defaults_to_direct_exit(monkeypatch):
     from app import exits
-    from app.errors import AppError
 
     monkeypatch.setattr(cfg, "config", cfg.config.model_copy(update={"outbound_proxies": ()}))
     exits.reset()
-    with pytest.raises(AppError, match="未配置校园网代理"):
-        ZhxgClient()
+    assert exits.current() == exits.DIRECT
+    assert exits.label(exits.DIRECT) == "本机直连"
+    assert exits.summary() == {"healthy": 1, "total": 1}
+
+    client = ZhxgClient()
+    assert client.exit == exits.DIRECT
+    assert client.session.proxies == {}
+    assert client.session.trust_env is False
+
     with pytest.raises(ExitUnreachableError):
         new_session("")
 

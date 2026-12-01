@@ -20,9 +20,8 @@ _ids = itertools.count()
 @pytest.fixture()
 def account():
     now = to_local_iso(local_now(cfg.config.tz))
-    user = db.upsert_user(f"pending-{next(_ids)}@example.com", now)
     row = db.insert_account({
-        "user_id": user["id"], "csu_username": f"pending-{next(_ids)}",
+        "csu_username": f"pending-{next(_ids)}",
         "password_enc": encrypt_secret("test"), "enabled": 0,
         "token": "test-token", "casual": "test-casual", "cookies": "[]", "token_at": now,
         "created_at": now, "updated_at": now,
@@ -30,7 +29,7 @@ def account():
     db.update_account(row["id"], {"last_status": "failed", "last_run_at": now})
     db.upsert_verification(row["id"], now, "manual", now, now)
     yield row
-    db.delete_user(user["email"])
+    db.delete_account(row["id"])
 
 
 def test_disabled_account_finishes_manual_verification(account, monkeypatch):
@@ -47,9 +46,10 @@ def test_disabled_account_finishes_manual_verification(account, monkeypatch):
     assert db.list_records(account["id"])[0]["trigger"] == "manual"
 
 
-def test_pending_state_survives_page_refresh(account):
+def test_pending_state_survives_page_refresh(account, monkeypatch):
+    monkeypatch.setattr(cfg.config, "password", "secret")
     client = TestClient(app)
-    client.cookies.set(auth.SESSION_COOKIE, auth.create_session(account["user_id"]))
+    client.cookies.set(auth.SESSION_COOKIE, auth.create_session())
 
     for path in ("/dashboard", "/ui/accounts"):
         response = client.get(path)

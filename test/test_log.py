@@ -43,13 +43,13 @@ def test_free_text_and_nested_fields_are_scrubbed(output):
 
 
 def test_enabled_change_keeps_audit_fields_without_full_username(output):
-    log.log_account_enabled_changed(user_id=4, account_id=12, username="8301210402",
+    log.log_account_enabled_changed(account_id=12, username="8301210402",
                                     enabled=False, source="api")
 
     text = output.getvalue()
     row = json.loads(text)
     assert "8301210402" not in text
     assert {key: value for key, value in row.items() if key not in {"t", "level"}} == {
-        "event": "account.enabled_changed", "user_id": 4, "account_id": 12,
+        "event": "account.enabled_changed", "account_id": 12,
         "csu_username_tail": "0402", "enabled": False, "source": "api",
     }

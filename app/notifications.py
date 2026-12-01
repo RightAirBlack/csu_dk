@@ -9,7 +9,12 @@ from .clock import local_now, to_local_iso
 from .domain import AuthError
 from .locks import lock_for
 from .log import log_event
-from .mailer import mailer_enabled, send_credential_invalid_notice, send_schedule_reset_notice
+from .mailer import (
+    mailer_enabled,
+    send_checkin_failed_notice,
+    send_credential_invalid_notice,
+    send_schedule_reset_notice,
+)
 from .redaction import scrub_detail
 from .validate import not_before_error
 
@@ -33,7 +38,7 @@ def send_credential_notice(account_id: int) -> None:
         # 先记录尝试，进程重启后也受次数上限约束。
         db.attempt_credential_notice(account_id, to_local_iso(now + timedelta(seconds=NOTICE_RETRY_SECONDS)))
         try:
-            result = send_credential_invalid_notice(target["email"], target["csu_username"])
+            result = send_credential_invalid_notice(target["csu_username"])
         except Exception as error:  # noqa: BLE001 - 邮件失败不影响账号状态
             log_event("account.credential_invalid_notify_failed", level="warning",
                       account_id=account_id, attempt=task["attempts"] + 1,
@@ -50,6 +55,23 @@ def retry_credential_notices(limit: int = 1) -> None:
     for task in db.due_credential_notices(now, MAX_NOTICE_ATTEMPTS, limit):
         with lock_for(f"account:{task['account_id']}"):
             send_credential_notice(task["account_id"])
+
+
+def notify_checkin_exhausted(account_id: int, username: str, reason: str) -> None:
+    """当日自动打卡重试次数耗尽时发送邮件提醒。"""
+    if not mailer_enabled():
+        return
+    target = db.get_account_notification_target(account_id)
+    if target and target["auth_error"] == AuthError.BAD_CREDENTIALS:
+        return
+    try:
+        result = send_checkin_failed_notice(username, scrub_detail(reason))
+    except Exception as error:  # noqa: BLE001 - 邮件失败不影响调度线程
+        log_event("account.checkin_failed_notify_failed", level="warning",
+                  account_id=account_id, error=scrub_detail(str(error)))
+        return
+    log_event("account.checkin_failed_notified", account_id=account_id,
+              sent=result.get("sent", False))
 
 
 def reset_not_before(account: dict, fields: dict) -> bool:
@@ -86,7 +108,7 @@ def retry_schedule_notices(limit: int = 1) -> None:
                 continue
             db.attempt_schedule_notice(account_id, to_local_iso(now + timedelta(seconds=NOTICE_RETRY_SECONDS)))
             try:
-                result = send_schedule_reset_notice(target["email"], target["csu_username"],
+                result = send_schedule_reset_notice(target["csu_username"],
                                                     task["not_before"], task["checkin_start"], task["checkin_end"])
             except Exception as error:  # noqa: BLE001 - 邮件失败保留重试任务
                 log_event("account.schedule_notify_failed", level="warning", account_id=account_id,

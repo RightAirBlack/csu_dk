@@ -11,14 +11,16 @@ from .log import log_event
 _frozen_until: dict[str, float] = {}
 _next_index = 0
 _lock = Lock()
+DIRECT = "direct"
 
 
 def _exits() -> list[str]:
-    return list(cfg.config.outbound_proxies)
+    proxies = list(cfg.config.outbound_proxies)
+    return proxies if proxies else [DIRECT]
 
 
 def label(exit_: str) -> str:
-    return exit_
+    return "本机直连" if exit_ == DIRECT else exit_
 
 
 def _is_healthy(candidate: str, now: float) -> bool:

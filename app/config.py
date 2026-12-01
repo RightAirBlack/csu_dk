@@ -12,7 +12,6 @@ from typing import Annotated
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
-from email_validator import EmailNotValidError, validate_email
 from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
@@ -23,22 +22,13 @@ from .validate import parse_hm
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = os.environ.get("CSU_DK_ENV_FILE", str(PROJECT_ROOT / ".env"))
 KEY_BYTES = 32
-_NAMED_FROM = re.compile(r"^(?P<name>.*?)\s*<(?P<email>[^<>\s]+)>\s*$")
+_EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
-def parse_mail_from(value: str) -> str | dict[str, str]:
-    """解析发件人地址及显示名称。"""
-    raw = value.strip()
-    match = _NAMED_FROM.fullmatch(raw)
-    email = match.group("email") if match else raw
-    try:
-        normalized = validate_email(email, check_deliverability=False).normalized
-    except EmailNotValidError as error:
-        raise ValueError(f"MAIL_FROM 不是合法发件人：{value}") from error
-    name = match.group("name").strip().strip('"') if match else ""
-    if name:
-        return {"name": name, "email": normalized}
-    return normalized
+def is_loopback_host(host: str) -> bool:
+    """判断监听地址是否为本机回环。"""
+    return host.strip().lower().strip("[]") in _LOOPBACK_HOSTS
 
 
 @dataclass(frozen=True)
@@ -62,13 +52,17 @@ class Settings(BaseSettings):
     port: int = Field(default=8443, ge=1, le=65535)
     tz: str = "Asia/Shanghai"
 
+    password: str = Field(default="", validation_alias="CSU_DK_PASSWORD")
     session_days: int = Field(default=14, ge=1, le=3650)
-    code_minutes: int = Field(default=10, ge=1, le=1440)
-    code_cooldown_seconds: int = Field(default=60, ge=1, le=86_400, validation_alias="CSU_DK_CODE_COOLDOWN")
-    allowed_emails: Annotated[tuple[str, ...], NoDecode] = ()
-    max_accounts_per_user: int = Field(default=5, ge=1, le=100, validation_alias="CSU_DK_MAX_ACCOUNTS")
     max_sessions_per_user: int = Field(default=5, ge=1, le=100, validation_alias="CSU_DK_MAX_SESSIONS")
     record_retention_days: int = Field(default=10, ge=1, le=3650)
+    login_verify_max: int = Field(default=10, ge=1, le=1000, validation_alias="CSU_DK_LOGIN_VERIFY_MAX")
+
+    smtp_host: str = Field(default="", validation_alias="CSU_DK_SMTP_HOST")
+    smtp_port: int = Field(default=465, ge=1, le=65535, validation_alias="CSU_DK_SMTP_PORT")
+    smtp_user: str = Field(default="", validation_alias="CSU_DK_SMTP_USER")
+    smtp_password: str = Field(default="", validation_alias="CSU_DK_SMTP_PASSWORD")
+    notify_email: str = Field(default="", validation_alias="CSU_DK_NOTIFY_EMAIL")
 
     cas_concurrency: int = Field(default=1, ge=1, le=8)
     relogin_cooldown_seconds: int = Field(default=60, ge=1, le=86_400, validation_alias="CSU_DK_RELOGIN_COOLDOWN")
@@ -83,8 +77,6 @@ class Settings(BaseSettings):
     ip_freeze_cooldown_seconds: int = Field(default=300, ge=1, le=604_800,
                                             validation_alias="CSU_DK_IP_FREEZE_COOLDOWN")
     cred_fail_max: int = Field(default=3, ge=1, le=100, validation_alias="CSU_DK_CRED_FAIL_MAX")
-    cred_fail_max_user: int = Field(default=6, ge=1, le=1000,
-                                    validation_alias="CSU_DK_CRED_FAIL_MAX_USER")
     cred_fail_max_ip: int = Field(default=10, ge=1, le=1000,
                                   validation_alias="CSU_DK_CRED_FAIL_MAX_IP")
     cred_fail_cooldown_seconds: int = Field(default=900, ge=1, le=86_400,
@@ -102,15 +94,6 @@ class Settings(BaseSettings):
         default=(), validation_alias="CSU_DK_PROXIES")
     cookie_secure: bool = False
 
-    # 同一 IP 和同一邮箱分别统计每日验证码请求次数，采用相同上限
-    login_code_daily_max: int = Field(default=10, ge=1, le=1000)
-    # 同一 IP 每 30 分钟内的验证码校验上限
-    login_code_verify_max: int = Field(default=5, ge=1, le=1000)
-
-    plunk_secret_key: str = Field(default="", validation_alias="PLUNK_SECRET_KEY")
-    plunk_api_url: str = Field(default="https://next-api.useplunk.com", validation_alias="PLUNK_API_URL")
-    mail_from: str = Field(default="", validation_alias="MAIL_FROM")
-
     @field_validator("data_dir", mode="before")
     @classmethod
     def _non_empty_data_dir(cls, value: object) -> object:
@@ -119,50 +102,17 @@ class Settings(BaseSettings):
             raise ValueError("数据目录不能为空")
         return value
 
-    @field_validator("plunk_secret_key", mode="before")
+    @field_validator("password", "smtp_host", "smtp_user", "smtp_password", "notify_email", mode="before")
     @classmethod
-    def _blank_plunk_secret(cls, value: object) -> object:
+    def _strip_optional_text(cls, value: object) -> str:
         return "" if value in ("", None) else str(value).strip()
 
-    @field_validator("plunk_api_url", mode="before")
+    @field_validator("notify_email")
     @classmethod
-    def _blank_plunk_url(cls, value: object) -> object:
-        if value in ("", None):
-            return "https://next-api.useplunk.com"
-        return str(value).strip().rstrip("/")
-
-    @field_validator("plunk_api_url")
-    @classmethod
-    def _valid_plunk_url(cls, value: str) -> str:
-        parsed = urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
-            raise ValueError(f"PLUNK_API_URL 不是合法的 http(s) 地址：{value}")
+    def _valid_notify_email(cls, value: str) -> str:
+        if value and not _EMAIL_RE.match(value):
+            raise ValueError(f"CSU_DK_NOTIFY_EMAIL 不是合法邮箱：{value}")
         return value
-
-    @field_validator("mail_from")
-    @classmethod
-    def _valid_mail_from(cls, value: str) -> str:
-        value = value.strip()
-        if value:
-            parse_mail_from(value)
-        return value
-
-    @field_validator("allowed_emails", mode="before")
-    @classmethod
-    def _split_emails(cls, value: object) -> tuple[str, ...]:
-        if isinstance(value, (tuple, list)):
-            items = [str(item).strip() for item in value]
-        else:
-            items = [item.strip() for item in str(value or "").split(",")]
-        cleaned = []
-        for item in items:
-            if not item:
-                continue
-            try:
-                cleaned.append(validate_email(item, check_deliverability=False).normalized.lower())
-            except EmailNotValidError as error:
-                raise ValueError(f"CSU_DK_ALLOWED_EMAILS 里有非法邮箱：{item}（{error}）") from error
-        return tuple(cleaned)
 
     @field_validator("outbound_proxies", mode="before")
     @classmethod
@@ -223,15 +173,13 @@ class Settings(BaseSettings):
     def _consistency(self) -> Settings:
         if not self.host.strip():
             raise ValueError("CSU_DK_HOST 不能为空")
+        if not is_loopback_host(self.host) and not self.password:
+            raise ValueError(f"监听非本机地址（{self.host}）时必须设置 CSU_DK_PASSWORD 访问口令")
         return self
 
     @property
-    def request_ip(self) -> Limit:
-        return Limit(86_400_000, self.login_code_daily_max)
-
-    @property
     def verify_ip(self) -> Limit:
-        return Limit(1_800_000, self.login_code_verify_max)
+        return Limit(1_800_000, self.login_verify_max)
 
 
 try:

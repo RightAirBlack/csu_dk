@@ -13,9 +13,9 @@ os.environ["CSU_DK_DATA_DIR"] = str(_TEST_DATA_DIR)
 os.environ["CSU_DK_TEST_DATA_DIR"] = str(_TEST_DATA_DIR)
 os.environ["CSU_DK_ENV_FILE"] = str(_TEST_DATA_DIR / ".env.absent")
 for _secret in (
-    "PLUNK_SECRET_KEY", "PLUNK_API_URL", "MAIL_FROM",
-    "TENCENT_SES_SECRET_ID", "TENCENT_SES_SECRET_KEY",
-    "TENCENT_SES_VERIFICATION_CODE_TEMPLATE_ID", "TENCENT_SES_CREDENTIAL_INVALID_TEMPLATE_ID",
+    "CSU_DK_PASSWORD",
+    "CSU_DK_SMTP_HOST", "CSU_DK_SMTP_PORT", "CSU_DK_SMTP_USER",
+    "CSU_DK_SMTP_PASSWORD", "CSU_DK_NOTIFY_EMAIL",
 ):
     os.environ.pop(_secret, None)
 
@@ -60,6 +60,17 @@ def _reset_login_state(monkeypatch):
     checkin.reset_login_state()
     checkin.reset_verifications()
     exits.reset()
+
+
+@pytest.fixture(autouse=True)
+def _clean_db():
+    from app import db
+
+    db._exec("DELETE FROM accounts")
+    db._exec("DELETE FROM sessions")
+    yield
+    db._exec("DELETE FROM accounts")
+    db._exec("DELETE FROM sessions")
 
 
 @pytest.fixture(autouse=True)

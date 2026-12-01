@@ -20,11 +20,6 @@ _counter = iter(range(1, 500))
 
 
 @pytest.fixture()
-def user():
-    return db.upsert_user("guard-test@example.com", to_local_iso(local_now(cfg.config.tz)))
-
-
-@pytest.fixture()
 def audit(monkeypatch):
     events: list[dict] = []
     monkeypatch.setattr(checkin, "log_event",
@@ -82,10 +77,10 @@ class FakeEngine(FakeLogin):
         return {"code": "200"}
 
 
-def make_account(user_id: int, **overrides) -> dict:
+def make_account(**overrides) -> dict:
     now = local_now(cfg.config.tz)
     row = {
-        "user_id": user_id, "csu_username": f"94{next(_counter):07d}",
+        "csu_username": f"94{next(_counter):07d}",
         "password_enc": encrypt_secret("whatever"), "enabled": 1, "dkdz": "",
         "created_at": to_local_iso(now), "updated_at": to_local_iso(now),
     }
@@ -93,14 +88,8 @@ def make_account(user_id: int, **overrides) -> dict:
     return db.insert_account(row)
 
 
-def due_account(user_id: int, **overrides) -> dict:
-    return make_account(
-        user_id,
-
-
-
-        **overrides,
-    )
+def due_account(**overrides) -> dict:
+    return make_account(**overrides)
 
 
 def test_credential_failures_trip_local_cooldown(real_login, audit):
@@ -149,21 +138,21 @@ def test_upstream_error_and_ip_freeze_do_not_count(real_login, audit):
     assert audit[-1]["result"] == "ip_frozen"
 
 
-def test_save_during_pause_neither_talks_to_school_nor_writes_db(user, real_login, monkeypatch):
+def test_save_during_pause_neither_talks_to_school_nor_writes_db(real_login, monkeypatch):
     checkin.pause_logins("测试：模拟学校冻结")
     client = FakeLogin()
     monkeypatch.setattr(checkin, "ZhxgClient", lambda *_args, **_kwargs: client)
-    before = db.list_accounts(user["id"])
+    before = db.list_accounts()
 
     with pytest.raises(LoginPausedError):
-        accounts.create_or_update(user, {"csuUsername": USERNAME, "password": "pw"}, ip="1.2.3.4")
+        accounts.create_or_update({"csuUsername": USERNAME, "password": "pw"}, ip="1.2.3.4")
 
     assert client.calls == 0, "暂停期间不该请求学校认证"
-    assert db.list_accounts(user["id"]) == before, "验证失败不能改动数据库里的账号"
+    assert db.list_accounts() == before, "验证失败不能改动数据库里的账号"
 
 
-def test_relogin_during_pause_does_not_talk_to_school(user, real_login, monkeypatch):
-    account = make_account(user["id"])
+def test_relogin_during_pause_does_not_talk_to_school(real_login, monkeypatch):
+    account = make_account()
     checkin.pause_logins("测试：模拟学校冻结")
     client = FakeLogin()
     monkeypatch.setattr(checkin, "build_client", lambda _account: client)
@@ -173,30 +162,16 @@ def test_relogin_during_pause_does_not_talk_to_school(user, real_login, monkeypa
     assert client.calls == 0
 
 
-def test_switching_username_does_not_bypass_the_user_limit(real_login):
-    user_id = 4242
-    for index in range(cfg.config.cred_fail_max_user):
-        with pytest.raises(RuntimeError):
-            checkin.cas_login(FakeLogin(RuntimeError("学号或密码错误")), f"2550000{index:02d}",
-                              "pw", entry=checkin.ENTRY_CREATE, user_id=user_id)
-    assert checkin.credential_failure_state("255000000")[1] == 0, "学号层不该到阈值"
-
-    with pytest.raises(RateLimitError):
-        checkin.cas_login(FakeLogin(RuntimeError("学号或密码错误")), "255000999", "pw",
-                          entry=checkin.ENTRY_CREATE, user_id=user_id)
-
-
 def test_switching_account_does_not_bypass_the_ip_limit(real_login):
     ip = "203.0.113.9"
     for index in range(cfg.config.cred_fail_max_ip):
         with pytest.raises(RuntimeError):
             checkin.cas_login(FakeLogin(RuntimeError("学号或密码错误")), f"2551000{index:02d}",
-                              "pw", entry=checkin.ENTRY_CREATE,
-                              user_id=10_000 + index, ip=ip)
+                              "pw", entry=checkin.ENTRY_CREATE, ip=ip)
 
     with pytest.raises(RateLimitError):
         checkin.cas_login(FakeLogin(RuntimeError("学号或密码错误")), "255100999", "pw",
-                          entry=checkin.ENTRY_CREATE, user_id=99_999, ip=ip)
+                          entry=checkin.ENTRY_CREATE, ip=ip)
 
 
 def test_sub_threshold_failures_expire_and_get_swept(monkeypatch):
@@ -218,7 +193,7 @@ def test_audit_log_records_no_secrets(real_login, audit):
     password = "Sup3rSecret!pwd"
     with pytest.raises(RuntimeError):
         checkin.cas_login(FakeLogin(RuntimeError("学号或密码错误")), USERNAME, password,
-                          entry=checkin.ENTRY_RELOGIN, user_id=7, account_id=9, ip="1.2.3.4")
+                          entry=checkin.ENTRY_RELOGIN, account_id=9, ip="1.2.3.4")
 
     blob = json.dumps(audit, ensure_ascii=False)
     assert password not in blob
@@ -229,7 +204,6 @@ def test_audit_log_records_no_secrets(real_login, audit):
     assert event["event"] == "checkin.login"
     assert event["entry"] == checkin.ENTRY_RELOGIN
     assert event["result"] == "bad_credentials"
-    assert event["user_id"] == 7
     assert event["account_id"] == 9
     assert event["ip"] == "1.2.3.4"
     assert event["fail_count"] == 1
@@ -380,12 +354,9 @@ def test_exit_summary_without_proxies(monkeypatch):
 
     monkeypatch.setattr(cfg, "config", cfg.config.model_copy(update={"outbound_proxies": ()}))
     exits.reset()
-    assert exits.summary() == {"healthy": 0, "total": 0}
-    assert exits.available() is False
-    from app.errors import AppError
-
-    with pytest.raises(AppError, match="未配置校园网代理"):
-        exits.current()
+    assert exits.summary() == {"healthy": 1, "total": 1}
+    assert exits.available() is True
+    assert exits.current() == exits.DIRECT
 
 
 def test_frozen_exit_retries_on_fallback(real_login, audit, monkeypatch):
