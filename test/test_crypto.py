@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import base64
+import os
 
 import pytest
 
@@ -62,4 +63,5 @@ def test_master_key_permissions_fixed():
     cfg.MASTER_KEY_PATH.chmod(0o644)
     cfg.reset_master_key_cache()
     cfg.read_master_key()
-    assert cfg.MASTER_KEY_PATH.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":
+        assert cfg.MASTER_KEY_PATH.stat().st_mode & 0o777 == 0o600

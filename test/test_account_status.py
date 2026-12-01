@@ -38,10 +38,10 @@ STATUS_CASES = [
 _counter = iter(range(1, 1000))
 
 
-def make_account(user_id: int, username: str | None = None, **overrides) -> dict:
+def make_account(_user_id: int = 0, username: str | None = None, **overrides) -> dict:
     now = to_local_iso(local_now(cfg.config.tz))
     row = {
-        "user_id": user_id, "csu_username": username or f"91{next(_counter):07d}", "password_enc": encrypt_secret("pw"),
+        "csu_username": username or f"91{next(_counter):07d}", "password_enc": encrypt_secret("pw"),
         "enabled": 1, "dkdz": "升华8栋", "created_at": now, "updated_at": now,
     }
     row.update(overrides)
@@ -50,7 +50,7 @@ def make_account(user_id: int, username: str | None = None, **overrides) -> dict
 
 @pytest.fixture()
 def user():
-    return db.upsert_user(USER_EMAIL, to_local_iso(local_now(cfg.config.tz)))
+    return {"id": 1}
 
 
 @pytest.fixture()
@@ -58,13 +58,12 @@ def client():
     return TestClient(fastapi_app)
 
 
-def ui_login(client: TestClient, email: str) -> None:
+def ui_login(client: TestClient, _email: str = "") -> None:
     from app import auth
 
-    auth.limiters["request_ip"].reset()
-    now = to_local_iso(local_now(cfg.config.tz))
-    db.upsert_user(email, now)
-    token = auth.create_session(db.find_user_by_email(email)["id"], "status-test")
+    if not auth.auth_required():
+        return
+    token = auth.create_session("status-test")
     client.cookies.set(auth.SESSION_COOKIE, token)
 
 
@@ -267,17 +266,17 @@ def test_bad_credentials_notifies_once_per_failure(user, monkeypatch):
     account = make_account(user["id"], username="999111916")
     sent = []
     monkeypatch.setattr("app.notifications.send_credential_invalid_notice",
-                        lambda email, username: sent.append((email, username)) or {"sent": True})
+                        lambda username: sent.append(username) or {"sent": True})
 
     error = RuntimeError("学号或密码错误")
     checkin.mark_auth_failure(account["id"], error, str(error))
     checkin.mark_auth_failure(account["id"], error, str(error))
 
-    assert sent == [(USER_EMAIL, "999111916")]
+    assert sent == ["999111916"]
 
     db.set_auth_error(account["id"], "")
     checkin.mark_auth_failure(account["id"], error, str(error))
-    assert sent == [(USER_EMAIL, "999111916"), (USER_EMAIL, "999111916")]
+    assert sent == ["999111916", "999111916"]
 
 
 def _stub_verify(monkeypatch):
@@ -298,7 +297,7 @@ def test_bad_credentials_disables_auto_checkin(user, monkeypatch):
     assert row["auth_error"] == "bad_credentials"
     assert row["enabled"] == 0
     assert [fields for event, fields in events if event == "account.enabled_changed"] == [{
-        "account_id": account["id"], "user_id": user["id"],
+        "account_id": account["id"],
         "csu_username_tail": account["csu_username"][-4:],
         "enabled": False, "source": "auth_failed",
     }]
@@ -488,54 +487,20 @@ def test_existing_account_saved_password_failure_records_kind(client, user, monk
     assert db.get_account_by_id(account["id"])["auth_error"] == "bad_credentials"
 
 
-def test_other_user_cannot_add_same_student_id(client, user, monkeypatch):
-    account = make_account(user["id"], username="999222001")
-    ui_login(client, "other-status-test@example.com")
-
-    verified = []
-    monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: verified.append(True) or {
-        "location": None, "address": None, "session": {}, "window": (None, None),
-    })
-
-    response = client.post("/api/accounts", json={
-        "csuUsername": account["csu_username"], "password": "x",
-    })
-    assert response.status_code == 409
-    assert response.json()["error"] == "该学号已绑定至其他用户"
-    assert verified == [True], "验证密码后才能暴露绑定状态"
-
-    # 原账号没被触碰，也没有新增第二条
-    assert decrypt_secret(db.get_account_by_id(account["id"])["password_enc"]) == "pw"
-    other = db.find_user_by_email("other-status-test@example.com")
-    assert db.count_accounts(other["id"]) == 0
-
-
-def test_ui_form_shows_duplicate_message(client, user, monkeypatch):
-    account = make_account(user["id"], username="999222003")
-    ui_login(client, "ui-dup-test@example.com")
-    monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
-        "location": None, "address": None, "session": {}, "window": (None, None),
-    })
-
-    html = client.post("/ui/accounts",
-                       data={"csuUsername": account["csu_username"], "password": "x"}).text
-    assert "该学号已绑定至其他用户" in html
-
-
 def test_database_rejects_duplicate_after_precheck_race(client, user, monkeypatch):
     account = make_account(user["id"], username="999222004")
-    ui_login(client, "race-status-test@example.com")
+    ui_login(client, USER_EMAIL)
     monkeypatch.setattr("app.accounts.verify_login", lambda *_a, **_k: {
         "location": None, "address": None, "session": {}, "window": (None, None),
     })
-    monkeypatch.setattr("app.db.account_username_taken", lambda _username: False)
+    monkeypatch.setattr("app.db.get_account_by_username", lambda _username: None)
 
     response = client.post("/api/accounts", json={
         "csuUsername": account["csu_username"], "password": "x",
     })
 
     assert response.status_code == 409
-    assert response.json()["error"] == "该学号已绑定至其他用户"
+    assert response.json()["error"] == "该学号已经添加过了"
 
 
 def test_owner_can_still_edit_own_account(client, user, monkeypatch):

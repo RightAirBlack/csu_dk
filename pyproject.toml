@@ -1,7 +1,7 @@
 [project]
 name = "csu-dk"
 version = "0.1.0"
-description = "中南大学妙妙道具：邮箱验证码登录，托管学号密码，自动打卡"
+description = "中南大学个人自动打卡工具"
 requires-python = ">=3.14"
 license = "MIT"
 dependencies = [
@@ -10,7 +10,6 @@ dependencies = [
     "requests>=2.32",
     "pycryptodome>=3.20",
     "pydantic-settings>=2.15.0",
-    "email-validator>=2.3.0",
     "beautifulsoup4>=4.15.0",
     "limits>=5.8.0",
     "apscheduler>=3.11.3",

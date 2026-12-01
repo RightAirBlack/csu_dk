@@ -1,0 +1,15 @@
+{% extends "mail/base.html" %}
+{% block title %}自动打卡失败{% endblock %}
+{% block content %}
+<p style="margin:0 0 12px;">
+  {%- if username_tail -%}
+  学号尾号 {{ username_tail }} 今日自动打卡重试已达上限，仍未成功。
+  {%- else -%}
+  今日自动打卡重试已达上限，仍未成功。
+  {%- endif -%}
+</p>
+{% if reason %}
+<p style="margin:0 0 12px;color:#555;">失败原因：{{ reason }}</p>
+{% endif %}
+<p style="margin:0;">请打开打卡面板查看详情或手动补打。</p>
+{% endblock %}

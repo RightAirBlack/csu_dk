@@ -1,8 +1,12 @@
 """数据库结构检查。"""
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path as PathClass
 
 import pytest
 
@@ -34,7 +38,10 @@ def test_init_adds_new_columns_without_rebuilding(tmp_path):
         conn.execute("ALTER TABLE accounts DROP COLUMN lx")
         conn.execute("ALTER TABLE verifications DROP COLUMN dklb")
         conn.execute("DROP TABLE schedule_notices")
-        conn.execute("INSERT INTO users (email, created_at) VALUES (?, ?)", ("preserved@example.com", "now"))
+        conn.execute(
+            "INSERT INTO accounts (csu_username, password_enc, created_at, updated_at) VALUES (?, ?, ?, ?)",
+            ("255000001", "enc", "now", "now"),
+        )
         assert db.missing_structure(db._reference_structure(), db._structure(conn))
 
         db._ensure_schema(conn)
@@ -45,7 +52,7 @@ def test_init_adds_new_columns_without_rebuilding(tmp_path):
         assert lx[2:5] == ("TEXT", 1, "''")
         dklb = next(row for row in conn.execute("PRAGMA table_info(verifications)") if row[1] == "dklb")
         assert dklb[2:5] == ("TEXT", 1, "'PA'")
-        assert conn.execute("SELECT email FROM users").fetchone()[0] == "preserved@example.com"
+        assert conn.execute("SELECT csu_username FROM accounts").fetchone()[0] == "255000001"
         assert db.missing_structure(db._reference_structure(), db._structure(conn)) == []
     finally:
         conn.close()
@@ -56,11 +63,10 @@ def test_nullable_lx_migration_preserves_accounts_and_records():
     try:
         conn.executescript(db._SCHEMA.replace("lx            TEXT NOT NULL DEFAULT ''", "lx            TEXT"))
         conn.execute("PRAGMA foreign_keys = ON")
-        conn.execute("INSERT INTO users (id,email,created_at) VALUES (1,'test@example.com','now')")
         for account_id, lx in ((1, None), (2, "2"), (3, "3")):
             conn.execute(
-                "INSERT INTO accounts (id,user_id,csu_username,password_enc,created_at,updated_at,lx) "
-                "VALUES (?,1,?,'encrypted','now','now',?)", (account_id, str(account_id), lx),
+                "INSERT INTO accounts (id,csu_username,password_enc,created_at,updated_at,lx) "
+                "VALUES (?,?,'encrypted','now','now',?)", (account_id, str(account_id), lx),
             )
         conn.execute("INSERT INTO records (account_id,run_at,trigger,status) VALUES (2,'now','manual','success')")
         records = conn.execute("SELECT * FROM records").fetchall()
@@ -97,52 +103,13 @@ def test_incompatible_database_is_not_migrated(tmp_path):
         conn.close()
 
 
-def test_unique_username_trigger_allows_legacy_duplicates(tmp_path):
-    schema_without_trigger = re.sub(
-        r"CREATE TRIGGER IF NOT EXISTS trg_accounts_unique_username(?:_update)?.*?END;\s*",
-        "",
-        db._SCHEMA,
-        flags=re.DOTALL,
-    )
-    conn = sqlite3.connect(tmp_path / "legacy.db", isolation_level=None)
+def test_legacy_multiuser_extra_table_is_rejected(tmp_path):
+    conn = sqlite3.connect(tmp_path / "multiuser.db", isolation_level=None)
     try:
-        conn.executescript(schema_without_trigger)
-        conn.executemany(
-            "INSERT INTO users (id,email,created_at) VALUES (?,?,?)",
-            [(1, "one@example.com", "now"), (2, "two@example.com", "now"),
-             (3, "three@example.com", "now")],
-        )
-        for user_id in (1, 2):
-            conn.execute(
-                """INSERT INTO accounts
-                   (user_id,csu_username,password_enc,enabled,dkdz,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (user_id, "999333001", "encrypted", 1, "", "now", "now"),
-            )
-
-        db._ensure_schema(conn)
-
-        with pytest.raises(sqlite3.IntegrityError,
-                           match=re.escape("accounts.csu_username already bound")):
-            conn.execute(
-                """INSERT INTO accounts
-                   (user_id,csu_username,password_enc,enabled,dkdz,created_at,updated_at)
-                   VALUES (?,?,?,?,?,?,?)""",
-                (3, "999333001", "encrypted", 1, "", "now", "now"),
-            )
-
-        # 历史重复行不改学号时仍可维护，但不能把其他账号改成重复学号。
-        conn.execute("UPDATE accounts SET dkdz = ? WHERE user_id = ?", ("升华8栋", 1))
-        conn.execute(
-            """INSERT INTO accounts
-               (user_id,csu_username,password_enc,enabled,dkdz,created_at,updated_at)
-               VALUES (?,?,?,?,?,?,?)""",
-            (3, "999333002", "encrypted", 1, "", "now", "now"),
-        )
-        with pytest.raises(sqlite3.IntegrityError,
-                           match=re.escape("accounts.csu_username already bound")):
-            conn.execute("UPDATE accounts SET csu_username = ? WHERE user_id = ?",
-                         ("999333001", 3))
+        conn.executescript(db._SCHEMA)
+        conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)")
+        with pytest.raises(RuntimeError, match="请删除旧数据库并重新启动"):
+            db._ensure_schema(conn)
     finally:
         conn.close()
 
@@ -175,12 +142,10 @@ def test_credential_notices_upgrade_preserves_existing_data(tmp_path):
     try:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(old_schema)
-        conn.execute("INSERT INTO users (id, email, created_at) VALUES (?, ?, ?)",
-                     (4, "upgrade@example.com", moment))
         conn.execute(
             """INSERT INTO accounts
-               (id, user_id, csu_username, password_enc, token, casual, cookies, created_at, updated_at)
-               VALUES (12, 4, '8301210402', :password_enc, :token, :casual, :cookies, :moment, :moment)""",
+               (id, csu_username, password_enc, token, casual, cookies, created_at, updated_at)
+               VALUES (12, '8301210402', :password_enc, :token, :casual, :cookies, :moment, :moment)""",
             {**sealed, "moment": moment},
         )
         conn.execute(
@@ -246,10 +211,6 @@ def test_missing_core_table_is_rejected(tmp_path, notices_missing):
 
 
 def test_db_check_command_reports_incompatible_database(tmp_path):
-    import subprocess
-    import sys
-    from pathlib import Path as PathClass
-
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     old_schema = re.sub(r",?\s*auth_error\s+TEXT NOT NULL DEFAULT ''", "", db._SCHEMA)
@@ -265,9 +226,10 @@ def test_db_check_command_reports_incompatible_database(tmp_path):
         capture_output=True,
         text=True,
         env={
+            **os.environ,
+            "CSU_DK_DATA_DIR": str(data_dir),
             "CSU_DK_TEST_DATA_DIR": str(data_dir),
             "CSU_DK_ENV_FILE": str(tmp_path / ".env.absent"),
-            "PATH": "/usr/bin:/bin",
         },
     )
 

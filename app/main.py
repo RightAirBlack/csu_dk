@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import accounts as accounts_service
-from . import auth, db, exits, netinfo, stats, ui
+from . import auth, db, exits, netinfo, ui
 from . import config as cfg
 from .checkin import has_fresh_login, is_verifying, relogin, run_checkin
 from .clock import local_now, to_local_iso
@@ -25,13 +25,8 @@ from .scheduler import start_scheduler, stop_scheduler
 from .startup import run_startup_checks
 
 
-class RequestCodeBody(BaseModel):
-    email: str = ""
-
-
-class VerifyBody(BaseModel):
-    email: str = ""
-    code: str = ""
+class LoginBody(BaseModel):
+    password: str = ""
 
 
 class AccountBody(BaseModel):
@@ -58,11 +53,9 @@ def _now_iso() -> str:
     return to_local_iso(local_now(cfg.config.tz))
 
 
-def _current_user(request: Request) -> dict:
-    user = auth.resolve_session(request.cookies.get(auth.SESSION_COOKIE))
-    if not user:
+def _require_auth(request: Request) -> None:
+    if not auth.resolve_session(request.cookies.get(auth.SESSION_COOKIE)):
         raise UnauthorizedError()
-    return user
 
 
 def _public_account(account: dict) -> dict:
@@ -82,8 +75,8 @@ def _public_account(account: dict) -> dict:
     }
 
 
-def _must_account(user_id: int, account_id: int) -> dict:
-    account = db.get_account(user_id, account_id)
+def _must_account(account_id: int) -> dict:
+    account = db.get_account(account_id)
     if not account:
         raise AppError("账号不存在", status=404, expose=True)
     return account
@@ -146,38 +139,28 @@ def health() -> dict:
     return {
         "ok": True,
         "time": _now_iso(),
+        "authRequired": auth.auth_required(),
         "mail": mailer_enabled(),
         "outboundExits": exits.summary(),
         "checkinStart": cfg.config.checkin_start,
     }
 
 
-@app.get("/api/stats")
-def public_stats() -> dict:
-    return stats.snapshot()
-
-
-@app.post("/api/auth/request-code")
-def request_code(request: Request, payload: RequestCodeBody | None = None) -> dict:
-    result = auth.request_login_code((payload.email if payload else ""), netinfo.client_ip(request))
-    response: dict = {"ok": True, "sent": result.get("sent", False)}
-    if not result.get("sent") and result.get("dev_code") and netinfo.is_local_request(request):
-        response["devCode"] = result["dev_code"]
-    return response
-
-
-@app.post("/api/auth/verify")
-def verify_code(request: Request, response: Response, payload: VerifyBody | None = None) -> dict:
-    result = auth.verify_login_code(payload.email if payload else "",
-                                    payload.code if payload else "",
-                                    netinfo.client_ip(request),
-                                    request.headers.get("user-agent", ""))
+@app.post("/api/auth/login")
+def login(request: Request, response: Response, payload: LoginBody | None = None) -> dict:
+    if not auth.auth_required():
+        return {"ok": True, "authRequired": False}
+    result = auth.verify_password(
+        payload.password if payload else "",
+        netinfo.client_ip(request),
+        request.headers.get("user-agent", ""),
+    )
     if not result.ok:
         return JSONResponse({"error": result.reason}, status_code=400)
 
     response.set_cookie(auth.SESSION_COOKIE, result.token,
                         **auth.session_cookie_options())
-    return {"ok": True, "user": {"email": result.user["email"]}}
+    return {"ok": True, "authRequired": True}
 
 
 @app.post("/api/auth/logout")
@@ -189,65 +172,65 @@ def logout(request: Request, response: Response) -> dict:
 
 @app.get("/api/auth/me")
 def me(request: Request) -> dict:
-    user = _current_user(request)
-    return {"user": {"email": user["email"]}, "mailEnabled": mailer_enabled()}
+    _require_auth(request)
+    return {"ok": True, "authRequired": auth.auth_required(), "mailEnabled": mailer_enabled()}
 
 
 @app.get("/api/accounts")
 def list_accounts(request: Request) -> dict:
-    user = _current_user(request)
-    return {"accounts": [_public_account(account) for account in db.list_accounts(user["id"])]}
+    _require_auth(request)
+    return {"accounts": [_public_account(account) for account in db.list_accounts()]}
 
 
 @app.post("/api/accounts")
 def create_account(request: Request, payload: AccountBody | None = None) -> dict:
+    _require_auth(request)
     fields = payload.model_dump(exclude_unset=True) if payload else {}
-    user = _current_user(request)
-    result = accounts_service.create_or_update(user, fields, ip=netinfo.client_ip(request))
+    result = accounts_service.create_or_update(fields, ip=netinfo.client_ip(request))
     account_id = result["account_id"]
-    out: dict = {"account": _public_account(_must_account(user["id"], account_id)), "verify": result["verify"]}
+    out: dict = {"account": _public_account(_must_account(account_id)), "verify": result["verify"]}
     if fields.get("runNow"):
-        out["run"] = run_checkin(_must_account(user["id"], account_id), Trigger.MANUAL)
-        out["account"] = _public_account(_must_account(user["id"], account_id))
+        out["run"] = run_checkin(_must_account(account_id), Trigger.MANUAL)
+        out["account"] = _public_account(_must_account(account_id))
     return out
 
 
 @app.patch("/api/accounts/{account_id}")
 def patch_account(request: Request, account_id: int, payload: AccountBody | None = None) -> dict:
-    user = _current_user(request)
-    accounts_service.update(user, account_id, payload.model_dump(exclude_unset=True) if payload else {},
+    _require_auth(request)
+    accounts_service.update(account_id, payload.model_dump(exclude_unset=True) if payload else {},
                             ip=netinfo.client_ip(request))
-    return {"account": _public_account(_must_account(user["id"], account_id))}
+    return {"account": _public_account(_must_account(account_id))}
 
 
 @app.delete("/api/accounts/{account_id}")
 def delete_account(request: Request, account_id: int) -> dict:
-    user = _current_user(request)
-    if not accounts_service.delete(user, account_id):
+    _require_auth(request)
+    if not accounts_service.delete(account_id):
         return JSONResponse({"error": "账号不存在"}, status_code=404)
     return {"ok": True}
 
 
 @app.post("/api/accounts/{account_id}/run")
 def run_now(request: Request, account_id: int) -> dict:
-    user = _current_user(request)
-    account = _must_account(user["id"], account_id)
+    _require_auth(request)
+    account = _must_account(account_id)
     result = run_checkin(account, Trigger.MANUAL)
-    return {"result": result, "account": _public_account(_must_account(user["id"], account_id))}
+    return {"result": result, "account": _public_account(_must_account(account_id))}
 
 
 @app.post("/api/accounts/{account_id}/relogin")
 def do_relogin(request: Request, account_id: int) -> dict:
-    user = _current_user(request)
-    account = _must_account(user["id"], account_id)
+    _require_auth(request)
+    account = _must_account(account_id)
 
     result = relogin(account, ip=netinfo.client_ip(request))
-    return {"result": result, "account": _public_account(_must_account(user["id"], account_id))}
+    return {"result": result, "account": _public_account(_must_account(account_id))}
 
 
 @app.get("/api/accounts/{account_id}/records")
 def records(request: Request, account_id: int, limit: int = 30) -> dict:
-    user = _current_user(request)
-    account = _must_account(user["id"], account_id)
+    _require_auth(request)
+    account = _must_account(account_id)
     rows = db.list_records(account["id"], min(max(limit, 1), 200))
     return {"records": [{**row, "message": scrub_optional(row.get("message"))} for row in rows]}

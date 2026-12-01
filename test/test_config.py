@@ -1,33 +1,29 @@
 """配置映射：.env.example 里写的每个变量，代码都必须真的读它。
 
-这条测试的由来：改用 pydantic-settings 时漏了 5 个映射（CSU_DK_MAX_ACCOUNTS 等），
+这条测试的由来：改用 pydantic-settings 时漏了 5 个映射，
 名字对不上，又因为默认值恰好相同，改了 .env 毫无效果却一直没被发现。
 """
 from __future__ import annotations
 
 import re
-from pathlib import Path
 
 import pytest
 
-from app.config import Settings
+from app.config import PROJECT_ROOT, Settings
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = PROJECT_ROOT / ".env.example"
 
 
 def documented() -> dict[str, str]:
-    return dict(re.findall(r"^([A-Z_]+)=(.*)$", EXAMPLE.read_text(), re.M))
+    return dict(re.findall(r"^([A-Z_]+)=(.*)$", EXAMPLE.read_text(encoding="utf-8"), re.M))
 
 
 SPECIAL = {
     "CSU_DK_TZ": "UTC",                          # 必须是合法时区
-    "CSU_DK_ALLOWED_EMAILS": "someone@example.com",  # 必须是合法邮箱
-    "CSU_DK_HOST": "0.0.0.0",
+    "CSU_DK_HOST": "localhost",                  # 保持回环，避免无口令监听外网校验拦截
     "CSU_DK_CHECKIN_START": "19:30",
-    "CSU_DK_COOKIE_SECURE": "true",            # 示例建议值与代码默认值不同
-    "MAIL_FROM": "Changed <changed@example.com>",
-    "PLUNK_API_URL": "https://mail.example.com",
+    "CSU_DK_SMTP_USER": "user@example.com",
+    "CSU_DK_NOTIFY_EMAIL": "notify@example.com",
 }
 
 
@@ -52,39 +48,31 @@ def test_data_dir_defaults_into_project(monkeypatch):
     monkeypatch.delenv("CSU_DK_DATA_DIR", raising=False)
     monkeypatch.delenv("CSU_DK_TEST_DATA_DIR", raising=False)
     assert Settings().data_dir == PROJECT_ROOT / "data"
-    assert "CSU_DK_HOME" not in EXAMPLE.read_text()
+    assert "CSU_DK_HOME" not in EXAMPLE.read_text(encoding="utf-8")
     # 测试别名仅供 test/conftest.py 使用：.env.example 里可以提及，但不许启用赋值
-    assert not re.search(r"^CSU_DK_TEST_DATA_DIR=", EXAMPLE.read_text(), re.M)
+    assert not re.search(r"^CSU_DK_TEST_DATA_DIR=", EXAMPLE.read_text(encoding="utf-8"), re.M)
 
 
-def test_blank_plunk_settings_are_treated_as_unset(monkeypatch):
-    monkeypatch.setenv("PLUNK_API_URL", "")
-    monkeypatch.setenv("PLUNK_SECRET_KEY", "")
-    settings = Settings()
-    assert settings.plunk_api_url == "https://next-api.useplunk.com"
-    assert settings.plunk_secret_key == ""
-
-
-@pytest.mark.parametrize("value", [
-    "ftp://mail.example.com",
-    "https://user:pass@mail.example.com",
-    "mail.example.com",
-])
-def test_plunk_api_url_rejects_invalid_values(monkeypatch, value):
-    monkeypatch.setenv("PLUNK_API_URL", value)
-    with pytest.raises(ValueError, match="PLUNK_API_URL"):
+def test_non_loopback_host_requires_password(monkeypatch):
+    monkeypatch.setenv("CSU_DK_HOST", "0.0.0.0")
+    monkeypatch.delenv("CSU_DK_PASSWORD", raising=False)
+    with pytest.raises(ValueError, match="CSU_DK_PASSWORD"):
         Settings()
 
+    monkeypatch.setenv("CSU_DK_PASSWORD", "my-secret")
+    assert Settings().host == "0.0.0.0"
 
-def test_mail_from_must_be_a_valid_sender(monkeypatch):
-    monkeypatch.setenv("MAIL_FROM", "not-an-email")
-    with pytest.raises(ValueError, match="MAIL_FROM"):
+
+def test_notify_email_rejects_invalid_values(monkeypatch):
+    monkeypatch.setenv("CSU_DK_NOTIFY_EMAIL", "not-an-email")
+    with pytest.raises(ValueError, match="CSU_DK_NOTIFY_EMAIL"):
         Settings()
 
+    monkeypatch.setenv("CSU_DK_NOTIFY_EMAIL", "  me@example.com  ")
+    assert Settings().notify_email == "me@example.com"
 
-SUGGESTIONS = {
-    "MAIL_FROM", "CSU_DK_ALLOWED_EMAILS", "CSU_DK_COOKIE_SECURE",
-}
+
+SUGGESTIONS: set[str] = set()
 
 
 def test_outbound_proxies_are_split_and_deduplicated(monkeypatch):

@@ -1,4 +1,4 @@
-"""并发与多进程边界：验证码原子消费、配额不穿透、锁回收、调度租约。"""
+"""并发与多进程边界：口令会话裁剪、并发防重、锁回收、调度租约。"""
 from __future__ import annotations
 
 import threading
@@ -13,12 +13,6 @@ from app.clock import local_now, to_local_iso
 from app.crypto import encrypt_secret
 from app.errors import RateLimitError
 from app.locks import active_lock_count, lock_for
-
-
-def inject_code(email: str, code: str) -> None:
-    now = local_now(cfg.config.tz)
-    db.insert_login_code(email, auth.hash_login_code(email, code),
-                         to_local_iso(now + timedelta(minutes=10)), to_local_iso(now))
 
 
 def run_concurrently(count: int, fn):
@@ -37,117 +31,31 @@ def run_concurrently(count: int, fn):
     return results
 
 
-def test_captcha_is_consumed_atomically(monkeypatch):
+def test_concurrent_password_logins_trim_sessions(monkeypatch):
     from app.ratelimit import SlidingWindow
 
-    email = "atomic@example.com"
-    inject_code(email, "424242")
-    # 本用例只验证并发消费的原子性，因此放宽与测试无关的校验频率限制
+    monkeypatch.setattr(cfg.config, "password", "secret")
+    monkeypatch.setattr(cfg.config, "max_sessions_per_user", 3)
     monkeypatch.setitem(auth.limiters, "verify_ip", SlidingWindow(86_400_000, 100))
+    db._exec("DELETE FROM sessions")
 
-    results = run_concurrently(8, lambda _i: auth.verify_login_code(email, "424242", "127.0.0.1", "concurrent"))
-    winners = [result for result in results if result.ok]
-    assert len(winners) == 1, f"应当只有一个请求成功，实际 {len(winners)} 个"
-
-    user = db.find_user_by_email(email)
-    sessions = db._all("SELECT token_hash FROM sessions WHERE user_id = ?", (user["id"],))
-    assert len(sessions) == 1, "并发成功一次也只该建一条会话"
-
-    losers = [result for result in results if not result.ok]
-    assert all(result.reason for result in losers)
+    results = run_concurrently(8, lambda _i: auth.verify_password("secret", "127.0.0.1", "concurrent"))
+    assert all(result.ok and result.token for result in results)
+    sessions = db._all("SELECT token_hash FROM sessions")
+    assert len(sessions) == 3
 
 
-def test_wrong_code_does_not_consume_and_counts_attempt():
-    email = "wrong-code@example.com"
-    inject_code(email, "111111")
+def test_wrong_password_creates_no_session(monkeypatch):
+    monkeypatch.setattr(cfg.config, "password", "secret")
     auth.limiters["verify_ip"].reset()
+    db._exec("DELETE FROM sessions")
 
-    result = auth.verify_login_code(email, "222222", "127.0.0.1", "t")
+    result = auth.verify_password("wrong", "127.0.0.1", "t")
     assert not result.ok
-    row = db.latest_login_code(email)
-    assert row["used"] == 0 and row["attempts"] == 1     # 错码不消耗，只计一次尝试
+    assert db._all("SELECT token_hash FROM sessions") == []
 
 
-def test_concurrent_code_requests_share_email_cooldown(monkeypatch):
-    email = "request-race@example.com"
-    sent = []
-    monkeypatch.setattr(auth, "send_login_code", lambda address, code: sent.append((address, code)) or {"sent": True})
-
-    def request(index):
-        try:
-            return auth.request_login_code(email, f"192.0.2.{index + 1}")
-        except RateLimitError:
-            return None
-
-    results = run_concurrently(6, request)
-    assert sum(result is not None for result in results) == 1
-    assert len(sent) == 1
-    assert db.count_recent_codes(email, "2000-01-01T00:00:00") == 1
-
-
-def test_consuming_code_does_not_reset_request_cooldown(monkeypatch):
-    email = "consumed-cooldown@example.com"
-    monkeypatch.setattr(auth, "send_login_code", lambda *_args: {"sent": True})
-    auth.request_login_code(email, "192.0.2.20")
-    row = db.latest_login_code(email)
-    assert db.consume_login_code(row["id"], auth.MAX_CODE_ATTEMPTS)
-
-    with pytest.raises(RateLimitError):
-        auth.request_login_code(email, "192.0.2.21")
-    assert db.count_recent_codes(email, "2000-01-01T00:00:00") == 1
-
-
-def test_email_daily_quota_includes_used_codes(monkeypatch):
-    email = "daily-quota@example.com"
-    monkeypatch.setattr(cfg.config, "login_code_daily_max", 1)
-    now = local_now(cfg.config.tz)
-    code_id = db.insert_login_code(email, "used-hash", to_local_iso(now), to_local_iso(now - timedelta(hours=1)))
-    assert db.consume_login_code(code_id, auth.MAX_CODE_ATTEMPTS)
-    sent = []
-    monkeypatch.setattr(auth, "send_login_code", lambda *_args: sent.append(True))
-
-    with pytest.raises(RateLimitError, match="24 小时内最多请求 1 次"):
-        auth.request_login_code(email, "192.0.2.22")
-    assert sent == []
-
-
-def test_sending_code_does_not_hold_database_transaction(monkeypatch):
-    email = "mail-outside-transaction@example.com"
-    finished = threading.Event()
-
-    def send(*_args):
-        def read_database():
-            db.latest_code_request(email)
-            finished.set()
-
-        thread = threading.Thread(target=read_database, daemon=True)
-        thread.start()
-        assert finished.wait(2), "发信期间其他请求应能访问数据库"
-        thread.join(timeout=2)
-        return {"sent": True}
-
-    monkeypatch.setattr(auth, "send_login_code", send)
-    assert auth.request_login_code(email, "192.0.2.23") == {"sent": True}
-
-
-def test_failed_mail_does_not_consume_email_quota(monkeypatch):
-    email = "failed-mail-quota@example.com"
-
-    def fail(*_args):
-        raise RuntimeError("发送失败")
-
-    monkeypatch.setattr(auth, "send_login_code", fail)
-    with pytest.raises(RuntimeError, match="发送失败"):
-        auth.request_login_code(email, "192.0.2.24")
-    assert db.latest_code_request(email) is None
-
-    monkeypatch.setattr(auth, "send_login_code", lambda *_args: {"sent": True})
-    assert auth.request_login_code(email, "192.0.2.25") == {"sent": True}
-
-
-def test_account_quota_cannot_be_exceeded_concurrently(monkeypatch):
-    user = db.upsert_user("quota-race@example.com", to_local_iso(local_now(cfg.config.tz)))
-    monkeypatch.setattr("app.config.config", cfg.config.model_copy(update={"max_accounts_per_user": 3}))
+def test_concurrent_create_same_username_produces_single_row(monkeypatch):
     monkeypatch.setattr("app.accounts.verify_login", lambda *_args, **_kw: {
         "location": {"canDk": True, "yxMc": "升华8栋"},
         "address": "升华8栋",
@@ -156,22 +64,11 @@ def test_account_quota_cannot_be_exceeded_concurrently(monkeypatch):
     })
     from app.accounts import create_or_update
 
-    results = run_concurrently(6, lambda index: _try_add(create_or_update, user, f"9777{index:05d}"))
-    saved = db.count_accounts(user["id"])
-    assert saved == 3, f"上限 3 却存了 {saved} 个"
-    rejected = [error for error in results if error]
-    assert len(rejected) == 3 and all("最多只能托管" in str(error) for error in rejected)
-
-    db._exec("DELETE FROM accounts WHERE user_id = ?", (user["id"],))
-    db._exec("DELETE FROM users WHERE id = ?", (user["id"],))
-
-
-def _try_add(create_or_update, user, username):
-    try:
-        create_or_update(user, {"csuUsername": username, "password": "x"})
-        return None
-    except Exception as error:  # noqa: BLE001 - 收集被拒的原因
-        return error
+    results = run_concurrently(6, lambda _i: create_or_update({"csuUsername": "977700001", "password": "x"}))
+    account_ids = {item["account_id"] for item in results}
+    assert len(account_ids) == 1
+    assert db.count_accounts() == 1
+    db._exec("DELETE FROM accounts WHERE csu_username = ?", ("977700001",))
 
 
 def test_lock_registry_is_recycled():
@@ -184,9 +81,8 @@ def test_lock_registry_is_recycled():
 
 def test_relogin_cooldown_lives_in_service_layer():
     now = to_local_iso(local_now(cfg.config.tz))
-    user = db.upsert_user("relogin-cool@example.com", now)
     account = db.insert_account({
-        "user_id": user["id"], "csu_username": "977800001", "password_enc": encrypt_secret("x"),
+        "csu_username": "977800001", "password_enc": encrypt_secret("x"),
         "enabled": 1, "dkdz": "", "created_at": now, "updated_at": now,
     })
     first = relogin(db.get_account_by_id(account["id"]))
@@ -195,8 +91,7 @@ def test_relogin_cooldown_lives_in_service_layer():
     with pytest.raises(RateLimitError):
         relogin(db.get_account_by_id(account["id"]))
 
-    db.delete_account(user["id"], account["id"])
-    db._exec("DELETE FROM users WHERE id = ?", (user["id"],))
+    db.delete_account(account["id"])
 
 
 def test_scheduler_lease_allows_only_one_owner():
@@ -220,10 +115,15 @@ def test_scheduler_lease_allows_only_one_owner():
 
 def test_schema_has_what_the_code_needs():
     structure = db._structure(db._conn)
-    for table in ("users", "accounts", "records", "sessions", "login_codes", "scheduler_lease"):
+    for table in ("accounts", "records", "sessions", "scheduler_lease",
+                  "verifications", "credential_notices", "schedule_notices"):
         assert table in structure, f"缺表：{table}"
+    for legacy in ("users", "login_codes"):
+        assert legacy not in structure, f"多余旧表：{legacy}"
     for column in ("auth_error", "password_enc", "cookies", "token_at"):
         assert column in structure["accounts"], f"accounts 缺列：{column}"
+    assert "user_id" not in structure["accounts"]
+    assert "user_id" not in structure["sessions"]
 
     rows = db._all("SELECT name, sql FROM sqlite_master WHERE type = 'index' AND tbl_name = 'records'")
     index = next(row for row in rows if row["name"] == "idx_records_account")

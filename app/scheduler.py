@@ -22,10 +22,10 @@ from .checkin import (
     sweep_login_state,
 )
 from .clock import local_now, parse_local, to_local_iso
-from .domain import DAY_SETTLED, Trigger
+from .domain import DAY_SETTLED, CheckinStatus, Trigger
 from .errors import AppError
 from .log import log_event
-from .notifications import retry_credential_notices, retry_schedule_notices
+from .notifications import notify_checkin_exhausted, retry_credential_notices, retry_schedule_notices
 from .redaction import scrub_detail
 from .validate import account_checkin_window, before_account_start, to_minutes
 
@@ -107,6 +107,19 @@ def _ready(account: dict, now: datetime, force: bool = False) -> bool:
     return not login_paused_until() or has_fresh_login(account)
 
 
+def _maybe_notify_exhausted(account: dict, now: datetime, message: str) -> None:
+    start, end = _daily_bounds(now)
+    acct_start, acct_end = _account_bounds(account, now)
+    start, end = max(start, acct_start), min(end, acct_end)
+    if start > end:
+        return
+    attempts = db.list_records_in_window(account["id"], Trigger.SCHEDULE,
+                                         to_local_iso(start), to_local_iso(end),
+                                         MAX_ATTEMPTS_PER_DAY, exclude_waiting=True)
+    if len(attempts) >= MAX_ATTEMPTS_PER_DAY:
+        notify_checkin_exhausted(account["id"], account["csu_username"], message)
+
+
 def run_batch(trigger: Trigger | str = Trigger.SCHEDULE, force: bool = False,
               accounts: list[dict] | None = None) -> list[tuple[dict, dict]]:
     now = local_now(cfg.config.tz)
@@ -129,6 +142,8 @@ def run_batch(trigger: Trigger | str = Trigger.SCHEDULE, force: bool = False,
             continue
         log_event("checkin.batch", account_id=account["id"], status=result["status"],
                   message=scrub_detail(result["message"]))
+        if trigger == Trigger.SCHEDULE and result["status"] == CheckinStatus.FAILED:
+            _maybe_notify_exhausted(account, now, result["message"])
     return results
 
 
@@ -185,13 +200,12 @@ def maintenance() -> None:
         return
 
     try:
-        codes = db.purge_codes_older_than(to_local_iso(now - timedelta(days=1)))
         sessions = db.purge_expired_sessions(to_local_iso(now))
         records = db.purge_old_records(to_local_iso(now - timedelta(days=cfg.config.record_retention_days)))
         verifications = db.purge_verifications(to_local_iso(now - timedelta(days=1)))
         sweep_login_state()
-        if codes or sessions or records or verifications:
-            log_event("maintenance.purged", codes=codes, sessions=sessions, records=records,
+        if sessions or records or verifications:
+            log_event("maintenance.purged", sessions=sessions, records=records,
                       verifications=verifications)
     except Exception as error:  # noqa: BLE001 - 清理失败只记日志，不能拖垮调度线程
         print(f"[maintenance] 清理失败：{error}", flush=True)

@@ -68,10 +68,10 @@ def log_event(event: str, *, level: Literal["debug", "info", "warning", "error",
     getattr(_logger, level)(event, **fields)
 
 
-def log_account_enabled_changed(*, user_id: int, account_id: int, username: str,
+def log_account_enabled_changed(*, account_id: int, username: str,
                                 enabled: bool, source: EnabledChangeSource) -> None:
     """记录账号启用状态变更，不写入完整学号。"""
-    log_event("account.enabled_changed", account_id=account_id, user_id=user_id,
+    log_event("account.enabled_changed", account_id=account_id,
               csu_username_tail=username[-4:] if username else "",
               enabled=enabled, source=source)
 

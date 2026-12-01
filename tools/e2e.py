@@ -3,7 +3,7 @@
 用法：
     CSU_USERNAME=学号 CSU_PASSWORD=密码 uv run python tools/e2e.py [baseUrl]
 
-脚本会在当前数据目录创建并清理测试用户；测试邮箱可通过 CSU_DK_E2E_EMAIL 指定。
+如服务端开启了访问口令，可通过 CSU_DK_PASSWORD 传入；脚本会添加并清理测试学号。
 """
 from __future__ import annotations
 
@@ -12,16 +12,13 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from datetime import timedelta
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from app import auth, db
 from app import config as cfg
-from app.clock import local_now, to_local_iso
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else f"http://127.0.0.1:{cfg.config.port}"
-EMAIL = os.environ.get("CSU_DK_E2E_EMAIL", "e2e-test@example.com")
+PASSWORD = os.environ.get("CSU_DK_PASSWORD", cfg.config.password)
 CSU_USER = os.environ.get("CSU_USERNAME")
 CSU_PASS = os.environ.get("CSU_PASSWORD")
 
@@ -58,47 +55,34 @@ def call(path: str, method: str = "GET", body: dict | None = None):
         return status, text
 
 
-def inject_login_code(email: str, code: str) -> int:
-    now = local_now(cfg.config.tz)
-    return db.insert_login_code(email, auth.hash_login_code(email, code),
-                                to_local_iso(now + timedelta(minutes=cfg.config.code_minutes)), to_local_iso(now))
-
-
 def main() -> int:
     status, health = call("/api/health")
     healthy = status == 200 and isinstance(health, dict) and health.get("ok") is True
     ok("健康检查", healthy, str(health)[:80])
     if not healthy:
         return 1
-    if db.find_user_by_email(EMAIL):
-        print(f"❌ 测试邮箱 {EMAIL} 已有用户，请换一个邮箱；不会删除现有数据")
-        return 1
-
-    code = "424242"
-    code_id = inject_login_code(EMAIL, code)
-    try:
-        return run_checks(code)
-    finally:
-        db.delete_login_code(code_id)
-        db.delete_user(EMAIL)
+    return run_checks(bool(health.get("authRequired")))
 
 
-def run_checks(code: str) -> int:
-    status, body = call("/api/auth/verify", "POST", {"email": EMAIL, "code": code})
-    logged_in = status == 200 and bool(cookie)
-    ok("邮箱验证码登录", logged_in, str(body)[:80])
-    if not logged_in:
-        return 1
+def run_checks(auth_required: bool) -> int:
+    if auth_required:
+        status, body = call("/api/auth/login", "POST", {"password": f"{PASSWORD}-wrong"})
+        ok("错误口令被拒", status == 400, str(body)[:80])
+        if status != 400:
+            if status == 429:
+                print("登录已被限流，请等限流窗口结束后再测")
+            return 1
 
-    status, body = call("/api/auth/verify", "POST", {"email": EMAIL, "code": "000000"})
-    ok("错误验证码被拒", status == 400, str(body)[:80])
-    if status != 400:
-        if status == 429:
-            print("验证码校验已被限流，请等限流窗口结束后再测")
-        return 1
+        status, body = call("/api/auth/login", "POST", {"password": PASSWORD})
+        logged_in = status == 200 and bool(cookie)
+        ok("访问口令登录", logged_in, str(body)[:80])
+        if not logged_in:
+            return 1
 
     status, _ = call("/api/accounts")
     ok("会话有效", status == 200)
+    if status != 200:
+        return 1
 
     if not CSU_USER or not CSU_PASS:
         print("\n⏭  未提供 CSU_USERNAME / CSU_PASSWORD，跳过打卡相关步骤")
@@ -134,9 +118,10 @@ def run_checks(code: str) -> int:
     status, _ = call(f"/api/accounts/{account_id}", "DELETE")
     ok("删除账号", status == 200)
 
-    call("/api/auth/logout", "POST")
-    status, _ = call("/api/accounts")
-    ok("登出后会话失效", status == 401)
+    if auth_required:
+        call("/api/auth/logout", "POST")
+        status, _ = call("/api/accounts")
+        ok("登出后会话失效", status == 401)
 
     print(f"\n{'❌ ' + str(failures) + ' 项失败' if failures else '✅ 全部通过'}")
     return 1 if failures else 0

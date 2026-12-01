@@ -41,7 +41,7 @@ def transaction() -> Iterator[None]:
             _conn.execute("COMMIT")
 
 
-_SCHEMA = (pathlib.Path(__file__).with_name("schema.sql")).read_text()
+_SCHEMA = (pathlib.Path(__file__).with_name("schema.sql")).read_text(encoding="utf-8")
 _ADDITIVE_TABLES = frozenset({"verifications", "credential_notices", "schedule_notices"})
 # 允许自动迁移的字段及其定义；键同时充当白名单。
 _ADDITIVE_COLUMN_DDL = {
@@ -68,8 +68,10 @@ def missing_structure(expected: dict[str, set[str]], actual: dict[str, set[str]]
 
 
 def unexpected_structure(expected: dict[str, set[str]], actual: dict[str, set[str]]) -> list[str]:
-    return [f"{table}.{column}" for table, columns in actual.items() if table in expected
-            for column in sorted(columns - expected[table])]
+    tables = sorted(set(actual) - set(expected))
+    columns = [f"{table}.{column}" for table, columns in actual.items() if table in expected
+               for column in sorted(columns - expected[table])]
+    return tables + columns
 
 
 def _reference_structure() -> dict[str, set[str]]:
@@ -172,78 +174,10 @@ def now_iso() -> str:
     return to_local_iso(local_now(cfg.config.tz))
 
 
-def find_user_by_email(email: str) -> dict | None:
-    return _one("SELECT * FROM users WHERE email = ?", (email,))
-
-
-def find_user_by_id(user_id: int) -> dict | None:
-    return _one("SELECT * FROM users WHERE id = ?", (user_id,))
-
-
-def upsert_user(email: str, created_at: str) -> dict:
-    existing = find_user_by_email(email)
-    if existing:
-        return existing
-    _exec("INSERT INTO users (email, created_at) VALUES (?, ?)", (email, created_at))
-    created = find_user_by_email(email)
-    if not created:
-        raise RuntimeError(f"创建用户失败：{email}")
-    return created
-
-
-def touch_user_login(user_id: int, moment: str) -> None:
-    _exec("UPDATE users SET last_login_at = ? WHERE id = ?", (moment, user_id))
-
-
-def insert_login_code(email: str, code_hash: str, expires_at: str, created_at: str) -> int:
-    cursor = _exec(
-        "INSERT INTO login_codes (email, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?)",
-        (email, code_hash, expires_at, created_at),
-    )
-    return int(cursor.lastrowid)
-
-
-def delete_login_code(code_id: int) -> bool:
-    return _exec("DELETE FROM login_codes WHERE id = ?", (code_id,)).rowcount > 0
-
-
-def purge_codes_older_than(cutoff_iso: str) -> int:
-    """验证码历史用于计算每日限额。"""
-    return _exec("DELETE FROM login_codes WHERE created_at <= ?", (cutoff_iso,)).rowcount
-
-
-def count_recent_codes(email: str, since_iso: str) -> int:
-    row = _one(
-        "SELECT COUNT(*) AS count FROM login_codes WHERE email = ? AND created_at >= ?",
-        (email, since_iso),
-    )
-    return int(row["count"]) if row else 0
-
-
-def latest_login_code(email: str) -> dict | None:
-    return _one("SELECT * FROM login_codes WHERE email = ? AND used = 0 ORDER BY id DESC LIMIT 1", (email,))
-
-
-def latest_code_request(email: str) -> dict | None:
-    return _one("SELECT created_at FROM login_codes WHERE email = ? ORDER BY id DESC LIMIT 1", (email,))
-
-
-def bump_code_attempts(code_id: int) -> None:
-    _exec("UPDATE login_codes SET attempts = attempts + 1 WHERE id = ?", (code_id,))
-
-
-def consume_login_code(code_id: int, max_attempts: int) -> bool:
-    """原子消费未使用且未超次数的验证码。"""
-    return _exec(
-        "UPDATE login_codes SET used = 1 WHERE id = ? AND used = 0 AND attempts < ?",
-        (code_id, max_attempts),
-    ).rowcount == 1
-
-
-def insert_session(token_hash: str, user_id: int, created_at: str, expires_at: str, user_agent: str = "") -> None:
+def insert_session(token_hash: str, created_at: str, expires_at: str, user_agent: str = "") -> None:
     _exec(
-        "INSERT INTO sessions (token_hash, user_id, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?, ?)",
-        (token_hash, user_id, created_at, expires_at, user_agent),
+        "INSERT INTO sessions (token_hash, created_at, expires_at, user_agent) VALUES (?, ?, ?, ?)",
+        (token_hash, created_at, expires_at, user_agent),
     )
 
 
@@ -259,13 +193,13 @@ def purge_expired_sessions(now: str) -> int:
     return _exec("DELETE FROM sessions WHERE expires_at <= ?", (now,)).rowcount
 
 
-def trim_sessions(user_id: int, keep: int) -> int:
+def trim_sessions(keep: int) -> int:
     """按 rowid 保留最新会话，避免 created_at 同秒并列。"""
     return _exec(
-        """DELETE FROM sessions WHERE user_id = ? AND rowid NOT IN (
-             SELECT rowid FROM sessions WHERE user_id = ? ORDER BY rowid DESC LIMIT ?
+        """DELETE FROM sessions WHERE rowid NOT IN (
+             SELECT rowid FROM sessions ORDER BY rowid DESC LIMIT ?
            )""",
-        (user_id, user_id, keep),
+        (keep,),
     ).rowcount
 
 
@@ -290,10 +224,8 @@ def get_verification(account_id: int) -> dict | None:
     return _one("SELECT * FROM verifications WHERE account_id = ?", (account_id,))
 
 
-def verifying_accounts(user_id: int) -> set[int]:
-    return {row["account_id"] for row in _all(
-        """SELECT v.account_id FROM verifications v
-           JOIN accounts a ON a.id = v.account_id WHERE a.user_id = ?""", (user_id,))}
+def verifying_accounts() -> set[int]:
+    return {row["account_id"] for row in _all("SELECT account_id FROM verifications")}
 
 
 def due_verifications(now_iso: str, limit: int) -> list[dict]:
@@ -341,8 +273,8 @@ def delete_credential_notice(account_id: int) -> None:
     _exec("DELETE FROM credential_notices WHERE account_id = ?", (account_id,))
 
 
-def count_accounts(user_id: int) -> int:
-    row = _one("SELECT COUNT(*) AS count FROM accounts WHERE user_id = ?", (user_id,))
+def count_accounts() -> int:
+    row = _one("SELECT COUNT(*) AS count FROM accounts")
     return int(row["count"]) if row else 0
 
 
@@ -374,30 +306,30 @@ def _open(row: dict | None) -> dict | None:
     return out
 
 
-def list_accounts(user_id: int) -> list[dict]:
-    return _all("SELECT * FROM accounts WHERE user_id = ? ORDER BY id", (user_id,))
+def list_accounts() -> list[dict]:
+    return _all("SELECT * FROM accounts ORDER BY id")
 
 
-def get_account(user_id: int, account_id: int) -> dict | None:
-    return _open(_one("SELECT * FROM accounts WHERE user_id = ? AND id = ?", (user_id, account_id)))
+def get_account(account_id: int) -> dict | None:
+    return _open(_one("SELECT * FROM accounts WHERE id = ?", (account_id,)))
 
 
 def get_account_by_id(account_id: int) -> dict | None:
     """拿锁后重读账号，避免用排队前的旧快照。"""
-    return _open(_one("SELECT * FROM accounts WHERE id = ?", (account_id,)))
+    return get_account(account_id)
 
 
 def get_account_notification_target(account_id: int) -> dict | None:
     return _one(
-        """SELECT a.csu_username, a.auth_error, a.enabled, a.user_id, u.email
-           FROM accounts a JOIN users u ON u.id = a.user_id
-           WHERE a.id = ?""",
+        """SELECT id, csu_username, auth_error, enabled
+           FROM accounts
+           WHERE id = ?""",
         (account_id,),
     )
 
 
-def get_account_by_username(user_id: int, csu_username: str) -> dict | None:
-    return _open(_one("SELECT * FROM accounts WHERE user_id = ? AND csu_username = ?", (user_id, csu_username)))
+def get_account_by_username(csu_username: str) -> dict | None:
+    return _open(_one("SELECT * FROM accounts WHERE csu_username = ?", (csu_username,)))
 
 
 def all_accounts_raw() -> list[dict]:
@@ -426,15 +358,15 @@ def insert_account(row: dict) -> dict | None:
     payload.update(row)
     payload = _seal(payload)
     _exec(
-        """INSERT INTO accounts (user_id, csu_username, password_enc, enabled,
+        """INSERT INTO accounts (csu_username, password_enc, enabled,
                                  jd, wd, dkdz, token, casual, cookies, token_at, auth_error,
                                  created_at, updated_at, checkin_start, checkin_end, not_before, lx)
-           VALUES (:user_id, :csu_username, :password_enc, :enabled,
+           VALUES (:csu_username, :password_enc, :enabled,
                    :jd, :wd, :dkdz, :token, :casual, :cookies, :token_at, :auth_error,
                    :created_at, :updated_at, :checkin_start, :checkin_end, :not_before, :lx)""",
         payload,
     )
-    return get_account_by_username(row["user_id"], row["csu_username"])
+    return get_account_by_username(row["csu_username"])
 
 
 def update_account(account_id: int, fields: dict) -> None:
@@ -451,8 +383,8 @@ def update_account(account_id: int, fields: dict) -> None:
             delete_credential_notice(account_id)
 
 
-def delete_account(user_id: int, account_id: int) -> bool:
-    return _exec("DELETE FROM accounts WHERE user_id = ? AND id = ?", (user_id, account_id)).rowcount > 0
+def delete_account(account_id: int) -> bool:
+    return _exec("DELETE FROM accounts WHERE id = ?", (account_id,)).rowcount > 0
 
 
 def all_enabled_accounts() -> list[dict]:
@@ -506,11 +438,6 @@ def list_records_in_window(account_id: int, trigger: str, start: str, end: str, 
                    WHERE account_id = ? AND trigger = ? AND run_at >= ? AND run_at <= ?
                    AND (? = 0 OR status != 'waiting')
                    ORDER BY id DESC LIMIT ?""", (account_id, trigger, start, end, exclude_waiting, limit))
-
-
-def delete_user(email: str) -> None:
-    """级联删掉用户及其账号/会话/记录（e2e 收尾用）。"""
-    _exec("DELETE FROM users WHERE email = ?", (email,))
 
 
 def queue_schedule_notice(account_id: int, not_before: str, start: str, end: str) -> None:

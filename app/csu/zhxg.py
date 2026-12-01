@@ -82,7 +82,8 @@ def new_session(proxy: str | None = None) -> requests.Session:
     session = requests.Session()
     session.trust_env = False
     session.csu_exit = proxy
-    session.proxies.update({"http": proxy, "https": proxy})
+    if proxy != exits.DIRECT:
+        session.proxies.update({"http": proxy, "https": proxy})
     return session
 
 

@@ -35,8 +35,6 @@ _login_paused_until = 0.0
 _cas_gate = threading.Semaphore(cfg.config.cas_concurrency)
 _credential_failures = FailureCooldown(cfg.config.cred_fail_max,
                                        cfg.config.cred_fail_cooldown_seconds)
-_user_failures = FailureCooldown(cfg.config.cred_fail_max_user,
-                                 cfg.config.cred_fail_cooldown_seconds)
 _ip_failures = FailureCooldown(cfg.config.cred_fail_max_ip,
                                cfg.config.cred_fail_cooldown_seconds)
 _global_attempts = (SlidingWindow(60_000, cfg.config.cas_login_per_minute)
@@ -87,7 +85,7 @@ def pause_logins(reason: str) -> None:
 def reset_login_state() -> None:
     global _login_paused_until
     _login_paused_until = 0.0
-    for guard in (_credential_failures, _user_failures, _ip_failures):
+    for guard in (_credential_failures, _ip_failures):
         guard.reset()
     for limiter in (_global_attempts, _attempt_gap):
         if limiter is not None:
@@ -111,39 +109,37 @@ def pending_verifications(limit: int) -> list[dict]:
 
 
 def sweep_login_state() -> int:
-    return sum(guard.sweep() for guard in (_credential_failures, _user_failures, _ip_failures))
+    return sum(guard.sweep() for guard in (_credential_failures, _ip_failures))
 
 
 def credential_failure_state(username: str) -> tuple[int, float]:
     return _credential_failures.state(f"u:{username}")
 
 
-def _guard_keys(username: str, user_id: int | None, ip: str | None) -> list[tuple[str, FailureCooldown]]:
+def _guard_keys(username: str, ip: str | None) -> list[tuple[str, FailureCooldown]]:
     keys = [(f"u:{username}", _credential_failures)]
-    if user_id is not None:
-        keys.append((f"id:{user_id}", _user_failures))
     if ip:
         keys.append((f"ip:{ip}", _ip_failures))
     return keys
 
 
-def _guard_blocked(username: str, user_id: int | None, ip: str | None) -> int:
-    return max((guard.blocked_for(key) for key, guard in _guard_keys(username, user_id, ip)),
+def _guard_blocked(username: str, ip: str | None) -> int:
+    return max((guard.blocked_for(key) for key, guard in _guard_keys(username, ip)),
                default=0)
 
 
-def _guard_record_failure(username: str, user_id: int | None, ip: str | None) -> int:
-    counts = [guard.record_failure(key) for key, guard in _guard_keys(username, user_id, ip)]
+def _guard_record_failure(username: str, ip: str | None) -> int:
+    counts = [guard.record_failure(key) for key, guard in _guard_keys(username, ip)]
     return counts[0]
 
 
-def _guard_clear(username: str, user_id: int | None, ip: str | None) -> None:
-    for key, guard in _guard_keys(username, user_id, ip):
+def _guard_clear(username: str, ip: str | None) -> None:
+    for key, guard in _guard_keys(username, ip):
         guard.clear(key)
 
 
-def _guard_state(username: str, user_id: int | None, ip: str | None) -> tuple[int, float]:
-    states = [guard.state(key) for key, guard in _guard_keys(username, user_id, ip)]
+def _guard_state(username: str, ip: str | None) -> tuple[int, float]:
+    states = [guard.state(key) for key, guard in _guard_keys(username, ip)]
     return states[0][0], max(until for _count, until in states)
 
 
@@ -158,14 +154,13 @@ def _is_credential_rejection(message: str) -> bool:
     return classify_cas_error(message) == "badCredentials"
 
 
-def _audit_login(entry: str, result: str, *, username: str, user_id: int | None,
+def _audit_login(entry: str, result: str, *, username: str,
                  account_id: int | None, ip: str | None, fail_count: int = 0) -> None:
-    fails, cooldown_until = _guard_state(username, user_id, ip)
+    fails, cooldown_until = _guard_state(username, ip)
     log_event(
         "checkin.login",
         entry=entry,
         result=result,
-        user_id=user_id,
         account_id=account_id,
         ip=ip or "",
         csu_username_tail=username[-4:] if username else "",
@@ -176,7 +171,7 @@ def _audit_login(entry: str, result: str, *, username: str, user_id: int | None,
 
 
 def cas_login(client: ZhxgClient, username: str, password: str | None, *,
-              entry: str, user_id: int | None = None, account_id: int | None = None,
+              entry: str, account_id: int | None = None,
               ip: str | None = None) -> str:
     """统一处理登录暂停、凭据冷却和审计。"""
     password_login_checked = False
@@ -188,20 +183,20 @@ def cas_login(client: ZhxgClient, username: str, password: str | None, *,
             return
         remaining = login_pause_remaining()
         if remaining > 0:
-            _audit_login(entry, "global_paused", username=username, user_id=user_id,
+            _audit_login(entry, "global_paused", username=username,
                          account_id=account_id, ip=ip)
             assert_login_allowed()
 
-        blocked = _guard_blocked(username, user_id, ip)
+        blocked = _guard_blocked(username, ip)
         if blocked > 0:
-            _audit_login(entry, "cred_cooldown", username=username, user_id=user_id,
+            _audit_login(entry, "cred_cooldown", username=username,
                          account_id=account_id, ip=ip)
             raise RateLimitError(f"密码连续输错，请 {blocked} 秒后再试", blocked)
 
         if _attempt_gap is not None and entry in USER_ENTRIES and not failover_retry:
             gap = _attempt_gap.take(username)
             if not gap.ok:
-                _audit_login(entry, "login_too_soon", username=username, user_id=user_id,
+                _audit_login(entry, "login_too_soon", username=username,
                              account_id=account_id, ip=ip)
                 raise RateLimitError(f"刚提交过，请 {gap.retry_after_sec} 秒后再试",
                                      gap.retry_after_sec)
@@ -211,7 +206,7 @@ def cas_login(client: ZhxgClient, username: str, password: str | None, *,
         if _global_attempts is not None:
             burst = _global_attempts.take("cas")
             if not burst.ok:
-                _audit_login(entry, "login_rate_limited", username=username, user_id=user_id,
+                _audit_login(entry, "login_rate_limited", username=username,
                              account_id=account_id, ip=ip)
                 raise RateLimitError(f"登录请求太密集，请 {burst.retry_after_sec} 秒后再试",
                                      burst.retry_after_sec)
@@ -230,7 +225,7 @@ def cas_login(client: ZhxgClient, username: str, password: str | None, *,
                 switched = exits.mark_frozen(client.exit, str(error))
                 if switched is None:
                     pause_logins(str(error))
-                _audit_login(entry, "ip_frozen", username=username, user_id=user_id,
+                _audit_login(entry, "ip_frozen", username=username,
                              account_id=account_id, ip=ip)
                 if switched is None or failover_retry:
                     raise
@@ -239,7 +234,7 @@ def cas_login(client: ZhxgClient, username: str, password: str | None, *,
                 continue
             except ExitUnreachableError:
                 # 客户端已冷却故障出口，此处最多换出口重试一次。
-                _audit_login(entry, "exit_unreachable", username=username, user_id=user_id,
+                _audit_login(entry, "exit_unreachable", username=username,
                              account_id=account_id, ip=ip)
                 if not exits.available() or failover_retry:
                     raise
@@ -248,25 +243,25 @@ def cas_login(client: ZhxgClient, username: str, password: str | None, *,
                 continue
             except Exception as error:
                 if not isinstance(error, ZhxgError) and _is_credential_rejection(str(error)):
-                    count = _guard_record_failure(username, user_id, ip)
-                    _audit_login(entry, "bad_credentials", username=username, user_id=user_id,
+                    count = _guard_record_failure(username, ip)
+                    _audit_login(entry, "bad_credentials", username=username,
                                  account_id=account_id, ip=ip, fail_count=count)
                 else:
                     result = classify_cas_error(str(error)) or "upstream_error"
-                    _audit_login(entry, result, username=username, user_id=user_id,
+                    _audit_login(entry, result, username=username,
                                  account_id=account_id, ip=ip)
                 raise
-            _guard_clear(username, user_id, ip)
-            _audit_login(entry, "ok", username=username, user_id=user_id,
+            _guard_clear(username, ip)
+            _audit_login(entry, "ok", username=username,
                          account_id=account_id, ip=ip)
             return html
 
 
 def verify_login(username: str, password: str, *, entry: str = ENTRY_CREATE,
-                 user_id: int | None = None, account_id: int | None = None,
+                 account_id: int | None = None,
                  ip: str | None = None) -> dict:
     client = ZhxgClient()
-    cas_login(client, username, password, entry=entry, user_id=user_id,
+    cas_login(client, username, password, entry=entry,
               account_id=account_id, ip=ip)
     data = {}
     try:
@@ -321,7 +316,7 @@ def _disable_broken_credentials(account_id: int, target: dict) -> None:
         return
     db.update_account(account_id, {"enabled": 0,
                                    "updated_at": to_local_iso(local_now(cfg.config.tz))})
-    log_account_enabled_changed(user_id=target["user_id"], account_id=account_id,
+    log_account_enabled_changed(account_id=account_id,
                                 username=target.get("csu_username") or "",
                                 enabled=False, source="auth_failed")
 
@@ -369,7 +364,7 @@ def _login(account: dict, *, entry: str = ENTRY_CHECKIN, ip: str | None = None) 
     except SecretDecryptError:
         password = None
     cas_login(client, account["csu_username"], password, entry=entry,
-              user_id=account.get("user_id"), account_id=account.get("id"), ip=ip)
+              account_id=account.get("id"), ip=ip)
     persist_state(account["id"], client)
     return client
 
@@ -511,7 +506,7 @@ def _determine_location(client, account, dklb: str = "PA") -> tuple[tuple[float,
         _save_location(account, school_name, coord)
     if source == "located":
         log_event("checkin.relocated", level="warning", account_id=account["id"],
-                  user_id=account.get("user_id"), building=school_name, previous=previous)
+                  building=school_name, previous=previous)
     return coord, found, source
 
 

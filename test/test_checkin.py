@@ -16,10 +16,10 @@ from app.errors import AppError, ExitUnreachableError
 _counter = iter(range(1, 1000))
 
 
-def make_account(user_id: int, **overrides) -> dict:
+def make_account(_user_id: int = 0, **overrides) -> dict:
     now = local_now(cfg.config.tz)
     row = {
-        "user_id": user_id, "csu_username": f"93{next(_counter):07d}",
+        "csu_username": f"93{next(_counter):07d}",
         "password_enc": encrypt_secret("whatever"), "enabled": 1, "dkdz": "",
         "created_at": to_local_iso(now), "updated_at": to_local_iso(now),
     }
@@ -29,7 +29,7 @@ def make_account(user_id: int, **overrides) -> dict:
 
 @pytest.fixture()
 def user():
-    return db.upsert_user("checkin-test@example.com", to_local_iso(local_now(cfg.config.tz)))
+    return {"id": 1}
 
 
 def test_has_fresh_login_rules(user):
@@ -52,7 +52,7 @@ def test_has_fresh_login_rules(user):
 @pytest.mark.parametrize("operation", ["checkin", "refresh", "relogin", "verification"])
 def test_deleted_account_is_rejected_before_network_calls(user, monkeypatch, operation):
     account = make_account(user["id"])
-    db.delete_account(user["id"], account["id"])
+    db.delete_account(account["id"])
     monkeypatch.setattr(checkin, "build_client", lambda *_args: pytest.fail("已删除的账号不能请求学校"))
     operations = {
         "checkin": lambda: checkin.run_checkin(account, "manual"),
@@ -1170,7 +1170,7 @@ def test_run_verifications_drops_deleted_account(user, monkeypatch):
     monkeypatch.setattr(checkin, "VERIFY_RECHECK_SEC", 0)
     account = make_account(user["id"])
     checkin._defer_verification(account, "2026-09-12T20:18:43", "schedule")
-    db.delete_account(user["id"], account["id"])
+    db.delete_account(account["id"])
 
     assert scheduler.run_verifications() == []
     assert checkin.is_verifying(account["id"]) is False
@@ -1653,3 +1653,21 @@ def test_recent_place_ignores_order_and_invalid_dates(monkeypatch):
     for ordered in (rows, list(reversed(rows))):
         client = SimpleNamespace(month_stats=lambda _, data=ordered: {"code": "200", "data": {"bykq": data}})
         assert checkin._recent_dz(client) == "最近地点"
+
+
+def test_direct_exit_runs_checkin_without_proxies(user, monkeypatch):
+    from app import exits
+
+    monkeypatch.setattr(cfg, "config", cfg.config.model_copy(update={"outbound_proxies": ()}))
+    exits.reset()
+    client = EngineClient(
+        {"sfydk": 0, "kdk": True, "dkbc": "校内住宿打卡"},
+        location={"canDk": True, "yxMc": "升华8栋"},
+        after={"sfydk": 1, "dksj": "2026-09-12 20:18:43"},
+    )
+    account = engine_account(user, monkeypatch, client, dkdz="升华8栋")
+
+    result = checkin.run_checkin(account, "manual")
+
+    assert result["status"] == "success"
+    assert exits.summary() == {"healthy": 1, "total": 1}
